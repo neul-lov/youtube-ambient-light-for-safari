@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ambient Light For Safari
 // @namespace    https://github.com/neul-lov/youtube-ambient-light-for-safari
-// @version      3.1.1
+// @version      3.1.2
 // @description  Ambient light (ambilight) for YouTube in Safari: the colors of the video glow around the player.
 // @author       neul-lov
 // @license      MIT
@@ -736,6 +736,7 @@
         const ext = gl.getExtension("WEBGL_lose_context");
         if (ext) ext.loseContext();
         canvas.remove();
+        canvas.width = canvas.height = 0; // Safari frees a canvas's memory only on GC otherwise
       },
     };
   }
@@ -814,6 +815,7 @@
 
       destroy() {
         canvas.remove();
+        for (const c of [canvas, dc, wc]) c.width = c.height = 0; // free now, not on GC
       },
     };
   }
@@ -1070,6 +1072,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
           );
         },
         result: () => (ready ? { data: out, flipY: false } : null),
+        destroy: () => buf.destroy(),
       };
     };
     const det = target(DET_W, DET_H, "rgba8unorm", GPUTextureUsage.COPY_SRC);
@@ -1305,6 +1308,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
           } else if (frame) {
             frame.destroy();
             frame = null;
+            frameGroups = new Map();
           }
         } catch (e) {
           // If frames keep failing to load for 2 s (not just a hiccup), let WebGL take over
@@ -1407,15 +1411,50 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
         }
       },
 
-      flush,
+      // End of an update: submit what is still queued and let go of the video frame. Once the work
+      // is submitted the VideoFrame is no longer needed, and holding on to it would keep a decoder
+      // frame (about 12 MB at 4K) alive for as long as the loop sleeps: while paused, scrolled away
+      // or in a background tab.
+      endUpdate() {
+        flush();
+        ext = null;
+        if (vframe) {
+          vframe.close();
+          vframe = null;
+        }
+      },
 
       // Whether the current video is read by copying its frames (shown in the settings panel)
       copying: () => extBroken,
 
+      // The renderer is dropped on every page that isn't a watch page and on every switch to and from
+      // fullscreen, so each video opened from the home page or search makes a new one. Everything is
+      // released right away instead of waiting for garbage collection, which these objects hardly
+      // trigger: the canvases' WebGPU drawing buffers live outside the JavaScript heap, and the fade
+      // animation (fill: both) kept the old canvases attached to the document's timeline.
       destroy() {
         destroyed = true;
+        if (topFade) topFade.cancel();
+        topFade = null;
         if (vframe) vframe.close();
         vframe = null;
+        ext = null;
+        pending = null;
+        for (const x of ctx) {
+          try {
+            x.unconfigure();
+          } catch (e) {}
+        }
+        for (const c of cv) c.width = c.height = 0;
+        for (const t of [src, mid, proj, tmp, frame, det, washT, chk, probe]) if (t) t.destroy();
+        for (const b of Object.values(U)) b.destroy();
+        detRB.destroy();
+        washRB.destroy();
+        src = mid = proj = tmp = frame = null;
+        gMid = gProject = gWash = gBlur = gFinal = null;
+        frameGroups = new Map();
+        uniforms.clear();
+        layouts.clear();
         wrap.remove();
         device.destroy();
       },
@@ -1787,6 +1826,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
     if (washObs) washObs.disconnect();
     washObs = null;
     wash.canvas.remove();
+    wash.canvas.width = wash.canvas.height = 0; // free now, not on GC
     wash = null;
     washInView = false;
   }
@@ -2196,6 +2236,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
     if (!geo) layout();
     if (!geo) return;
     drawing = true;
+    const r = renderer;
     const t0 = performance.now();
     try {
       if (!renderer.upload(video)) return;
@@ -2216,15 +2257,18 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
         lastWash = now;
         updateWash();
       }
-      // WebGPU: submit whatever is still queued (the video frame expires at the end of this task)
-      if (renderer.flush) renderer.flush();
-
       needFull = false;
       lastDraw = now;
       if (!box.classList.contains("ambl-ready")) box.classList.add("ambl-ready");
     } catch (e) {
       rendererFailed(e);
     } finally {
+      // WebGPU: submit whatever is still queued and close the video frame, also after an early return
+      if (r.endUpdate) {
+        try {
+          r.endUpdate();
+        } catch (e) {}
+      }
       drawing = false;
       costAvg = costAvg * 0.9 + (performance.now() - t0) * 0.1;
     }
