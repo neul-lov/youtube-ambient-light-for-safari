@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ambient Light For Safari
 // @namespace    https://github.com/neul-lov/youtube-ambient-light-for-safari
-// @version      3.1.2
+// @version      3.1.3
 // @description  Ambient light (ambilight) for YouTube in Safari: the colors of the video glow around the player.
 // @author       neul-lov
 // @license      MIT
@@ -367,6 +367,7 @@
 
   const VIDEO_EVENTS = {
     play: () => restartLoop(),
+    pause: () => trimRenderer(),
     seeked: () => {
       needFull = true;
       drawNow();
@@ -1135,6 +1136,12 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
     let videoKey = ""; // source and size of the video the checks below refer to
     let keySrc = "", keyW = 0, keyH = 0;
     let extOK = false; // the external texture shows the current video
+    // A check found the frame too dark to tell. Meanwhile the external texture is used instead of a
+    // full-size copy: many videos start from black, and copying them meant a texture the size of
+    // the video (about 33 MB at 4K) plus a full-frame copy on every update. A dark glow looks the
+    // same either way, and the checks keep running twice a second, so a video that can't be read
+    // directly goes back to copying as soon as a frame is bright enough to tell.
+    let extDark = false;
     let extBroken = false; // it doesn't (until the video changes)
     let checking = false;
     let lastCheck = 0;
@@ -1187,8 +1194,10 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
             if (destroyed || key !== videoKey) return;
             if (e > 4) {
               extOK = true;
+              extDark = false;
               brokenVotes = 0;
             } else if (c > 24) {
+              extDark = false;
               // Copy until it is settled; a second check on another frame decides (a dark frame with a
               // few bright pixels can fool one check)
               extOK = false;
@@ -1197,7 +1206,9 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
                 console.info("[Ambient Light] WebGPU can't read this video directly; copying its frames instead.");
               }
             }
-            // Both dark: probably a dark scene, so check again on a later update
+            // Both dark: probably a dark scene, so check again on a later update. Unless a check
+            // already pointed to a broken video, read it directly until then.
+            else if (!extOK && !brokenVotes) extDark = true;
           },
           () => (checking = false)
         );
@@ -1276,7 +1287,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
           const key = srcUrl + "|" + vw + "x" + vh;
           // A new video, or a new resolution (which can come from another decoder): check again
           videoKey = key;
-          extOK = extBroken = false;
+          extOK = extBroken = extDark = false;
           brokenVotes = 0;
           lastCheck = 0;
           failingSince = 0;
@@ -1293,7 +1304,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
             const since = performance.now() - lastCheck;
             if (!checking && (extOK ? since > 10000 : since > 500)) checkExternal(v);
           }
-          if (!extOK) {
+          if (!extOK && !extDark) {
             if (!frame || frame.width !== vw || frame.height !== vh) {
               if (frame) frame.destroy();
               frameGroups = new Map();
@@ -1422,6 +1433,15 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
           vframe.close();
           vframe = null;
         }
+      },
+
+      // Nothing will be drawn for a while (paused, tab hidden, scrolled away): drop the full-size
+      // copy of the video frame (about 33 MB at 4K), which the next update makes again
+      trim() {
+        if (!frame || drawing) return;
+        frame.destroy();
+        frame = null;
+        frameGroups = new Map();
       },
 
       // Whether the current video is read by copying its frames (shown in the settings panel)
@@ -2193,6 +2213,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
     // Stop the loop while nothing that uses it is on screen (it restarts when visible again)
     if (document.hidden || (!inView && !washVisible())) {
       running = false;
+      trimRenderer();
       return;
     }
     // If drawing gets expensive, back off so the main thread stays under about a third of its time
@@ -2206,6 +2227,10 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
       // Re-arm even if something threw, so one bad frame cannot end the loop
       if (running) scheduleAfter(interval - (performance.now() - lastDraw) - 20);
     }
+  }
+
+  function trimRenderer() {
+    if (renderer && renderer.trim) renderer.trim();
   }
 
   function queueRedraw() {
@@ -2607,6 +2632,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
   );
   window.addEventListener("resize", () => layout());
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) trimRenderer();
     if (!document.hidden && video) {
       needFull = true;
       drawNow();
