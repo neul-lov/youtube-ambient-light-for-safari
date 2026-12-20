@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ambient Light For Safari
 // @namespace    https://github.com/neul-lov/youtube-ambient-light-for-safari
-// @version      3.1.3
+// @version      3.1.4
 // @description  Ambient light (ambilight) for YouTube in Safari: the colors of the video glow around the player.
 // @author       neul-lov
 // @license      MIT
@@ -666,6 +666,15 @@
         return true;
       },
 
+      // Nothing will be drawn for a while (paused, tab hidden, scrolled away): drop the full-size
+      // copy of the video frame (about 33 MB at 4K) that upload() made. The next upload makes it
+      // again; the small downscale/blur targets stay.
+      trim() {
+        if (!vtex || drawing || lost || gl.isContextLost()) return;
+        gl.deleteTexture(vtex);
+        vtex = makeTex();
+      },
+
       detect() {
         if (!det) return null;
         run(progs.sample, det, DET_W, DET_H, vtex, {
@@ -1094,8 +1103,11 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
     const encoder = () => pending || (pending = device.createCommandEncoder());
     const flush = () => {
       if (!pending) return;
-      device.queue.submit([pending.finish()]);
+      // Clear pending first: if finish() throws, the encoder must not stay pending and be finished
+      // (and submitted) again by the next flush
+      const enc = pending;
       pending = null;
+      device.queue.submit([enc.finish()]);
     };
 
     // ── Reading the video frame ──
@@ -1149,10 +1161,12 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
     let brokenVotes = 0; // consecutive checks where the external texture was black but the copy was not
     let failingSince = 0; // when frames started failing to load (0 while they load)
 
-    // Brightest channel value in a texture, read back asynchronously
-    const readMax = (tex, w, h, enc) => {
+    // Brightest channel value in a texture, read back asynchronously. The buffer is added to
+    // `bufs` as soon as it is made, so the caller can destroy it if the readback never starts.
+    const readMax = (tex, w, h, enc, bufs) => {
       const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
       const buf = device.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      bufs.push(buf);
       enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow }, [w, h]);
       return () =>
         buf.mapAsync(GPUMapMode.READ).then(() => {
@@ -1174,6 +1188,7 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
       checking = true;
       lastCheck = performance.now();
       const key = videoKey;
+      const bufs = []; // this check's readback buffers; mapAsync destroys them once it starts
       try {
         const vw = v.videoWidth, vh = v.videoHeight;
         const w = Math.min(PROBE_W, vw), h = Math.min(PROBE_H, vh);
@@ -1185,10 +1200,12 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
           const origin = [Math.floor(((vw - w) * (k + 1)) / 4), Math.floor(((vh - h) * (k + 1)) / 4)];
           device.queue.copyExternalImageToTexture({ source: v, origin }, { texture: probe, origin: [0, k * PROBE_H] }, [w, h]);
         }
-        const extMax = readMax(chk, CHK_W, CHK_H, enc);
-        const copyMax = readMax(probe, PROBE_W, PROBE_H * 3, enc);
+        const extMax = readMax(chk, CHK_W, CHK_H, enc, bufs);
+        const copyMax = readMax(probe, PROBE_W, PROBE_H * 3, enc, bufs);
         flush();
-        Promise.all([extMax(), copyMax()]).then(
+        const reads = [extMax(), copyMax()];
+        bufs.length = 0; // the mapAsync calls above take over (and destroy) the buffers
+        Promise.all(reads).then(
           ([e, c]) => {
             checking = false;
             if (destroyed || key !== videoKey) return;
@@ -1213,6 +1230,10 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
           () => (checking = false)
         );
       } catch (e) {
+        // The check threw before mapAsync could take the buffers: destroy them now, and drop the
+        // unfinished encoder so the next flush does not submit copies to destroyed buffers
+        for (const b of bufs) b.destroy();
+        pending = null;
         // Try again on a later update; meanwhile the copied frame keeps the glow right
         checking = false;
       }
@@ -2292,9 +2313,14 @@ struct U { dir: vec2f, sigma: f32, pad: f32, adj: vec4f, bg: vec4f };
       if (r.endUpdate) {
         try {
           r.endUpdate();
-        } catch (e) {}
+        } catch (e) {
+          rendererFailed(e);
+        }
       }
       drawing = false;
+      // A paused video gets no later frame callbacks, so the full-size copy made by this single
+      // redraw (seeked, loadeddata, visibilitychange...) would stay in memory until the next one
+      if (video && video.paused) trimRenderer();
       costAvg = costAvg * 0.9 + (performance.now() - t0) * 0.1;
     }
   }
